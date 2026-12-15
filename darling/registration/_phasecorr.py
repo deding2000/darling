@@ -102,3 +102,71 @@ def masked_ncc(A, B, mask_A, mask_B, shift, min_px=2000):
     x, y = a[ok] - a[ok].mean(), b[ok] - b[ok].mean()
     denom = np.sqrt((x * x).sum() * (y * y).sum())
     return float((x * y).sum() / denom) if denom > 0 else np.nan
+
+
+def _sub_pixel_offset(left, centre, right):
+    """Offset (in [-0.5, 0.5]) of the maximum of the parabola through three neighbouring samples."""
+    curvature = left - 2 * centre + right
+    return 0.5 * (left - right) / curvature if curvature < 0 else 0.0
+
+
+def masked_ncc_shift(reference, moving, mask_reference=None, mask_moving=None, max_shift=(10, 30), min_px=2000):
+    """In-plane shift that registers ``moving`` onto ``reference``: the maximum of the :func:`masked_ncc` over all
+    whole-pixel shifts up to ``max_shift``, refined to sub-pixels with a parabola per axis.
+
+    Unlike :func:`phase_cross_correlation` only voxels inside both masks count at every shift (so neither the mask
+    outline nor the frame edges contribute) and the search is bounded. Use it for maps that are similar rather than
+    identical, e.g. neighbouring layers, where the phase-correlation peak drowns in noise. All shifts are evaluated
+    at once with FFTs (Padfield, IEEE Trans. Image Process. 21, 2706 (2012)).
+
+    Args:
+        reference, moving (:obj:`numpy array`): 2D maps of the same shape; NaN is treated as masked.
+        mask_reference, mask_moving (:obj:`numpy array`): bool masks (default: the finite voxels).
+        max_shift (int or tuple): largest shift searched, in pixels (y, x).
+        min_px (int): shifts with fewer overlapping voxels are not considered.
+
+    Returns:
+        shift (:obj:`numpy array`): (dy, dx) float (``scipy.ndimage.shift`` convention); NaN if no shift is valid.
+        ncc (float): the NCC at the best whole-pixel shift.
+        at_limit (bool): True if the maximum is on the border of the search range, i.e. not a real peak.
+    """
+    a, b = np.asarray(reference, float), np.asarray(moving, float)
+    if a.shape != b.shape:
+        raise ValueError(f"shape mismatch: {a.shape} vs {b.shape}")
+    ma = np.isfinite(a) if mask_reference is None else np.asarray(mask_reference, bool) & np.isfinite(a)
+    mb = np.isfinite(b) if mask_moving is None else np.asarray(mask_moving, bool) & np.isfinite(b)
+    if min(ma.sum(), mb.sum()) < max(min_px, 1):
+        return np.full(2, np.nan), np.nan, False
+    limit = np.minimum(np.broadcast_to(max_shift, 2).astype(int), np.array(a.shape) - 1)
+    a, b = np.where(ma, a - a[ma].mean(), 0.0), np.where(mb, b - b[mb].mean(), 0.0)
+
+    shape = [n + m for n, m in zip(a.shape, limit)]          # zero padding: no wrap-around within the limit
+    window = np.ix_(*[np.arange(-m, m + 1) for m in limit])
+    fa, faa, fma = (np.fft.rfft2(v, shape) for v in (a, a * a, ma.astype(float)))
+    fb, fbb, fmb = (np.conj(np.fft.rfft2(v, shape)) for v in (b, b * b, mb.astype(float)))
+
+    def correlate(u, v):
+        return np.fft.irfft2(u * v, shape)[window]
+
+    n = np.round(correlate(fma, fmb))
+    n_safe = np.maximum(n, 1)
+    sum_a, sum_b = correlate(fa, fmb), correlate(fma, fb)
+    var_a = correlate(faa, fmb) - sum_a**2 / n_safe
+    var_b = correlate(fma, fbb) - sum_b**2 / n_safe
+    eps = 1e-12 * max((a * a).sum() * (b * b).sum(), np.finfo(float).tiny)
+    ok = (n >= max(min_px, 1)) & (var_a * var_b > eps) & (var_a > 0)
+    if not ok.any():
+        return np.full(2, np.nan), np.nan, False
+    ncc = np.full(n.shape, -np.inf)
+    ncc[ok] = (correlate(fa, fb) - sum_a * sum_b / n_safe)[ok] / np.sqrt((var_a * var_b)[ok])
+
+    k = np.array(np.unravel_index(np.argmax(ncc), ncc.shape))
+    shift = (k - limit).astype(float)
+    at_limit = bool(np.any((limit > 0) & ((k == 0) | (k == 2 * limit))))
+    for ax in range(2):
+        if 0 < k[ax] < 2 * limit[ax]:
+            step = np.eye(2, dtype=int)[ax]
+            left, right = ncc[tuple(k - step)], ncc[tuple(k + step)]
+            if np.isfinite(left) and np.isfinite(right):
+                shift[ax] += _sub_pixel_offset(left, ncc[tuple(k)], right)
+    return shift, float(ncc[tuple(k)]), at_limit
