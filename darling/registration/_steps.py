@@ -94,7 +94,7 @@ def _inplane_maps(features, name):
 
 
 def register_steps(fixed, moving, z_fixed, z_moving, dz_bin=0.05, min_px=2000, upsample_factor=4,
-                   z_field="logkam", inplane_field="share"):
+                   z_field="logkam", inplane_field="share", min_ncc=0.35):
     """Register strain step ``moving`` onto step ``fixed``.
 
     Args:
@@ -106,6 +106,9 @@ def register_steps(fixed, moving, z_fixed, z_moving, dz_bin=0.05, min_px=2000, u
         z_field: field of the z search (a key of ``layer_features(...)["fields"]``: "logkam" (default), "kam",
             "share" or an extra field). Each layer pair is aligned on the mean-subtracted field in the interior 
             and scored by its NCC on the overlapping interiors.
+        min_ncc: a best NCC below this is flagged ("ncc_low") and warned about: the match is probably accidental,
+            e.g. because the material lies outside the fixed volume. The default is for single layers and log KAM on
+            grain 149 (correct matches >= 0.42, accidental ones <= 0.30); 0 switches the check off.
         inplane_field: field of the in-plane step ("share" by default), correlated with 0 outside the grain,
              so the grain outline contributes.
 
@@ -118,6 +121,7 @@ def register_steps(fixed, moving, z_fixed, z_moving, dz_bin=0.05, min_px=2000, u
             "transform": (-d, dy, dx) rounded, ready for :func:`apply_shift` on the moving volume,
             "z_at_edge": True if the best dz is the first or last one covered by the layers (also warned about): the
                 peak is not enclosed, so dz_um is not interpolated and the material may lie outside the fixed volume,
+            "ncc_low": True if "ncc_peak" < ``min_ncc`` (also warned about); do not use the result,
             "ncc_peak", "ncc_all_pairs_median", "ncc_by_dz_um", "matched_layer_pairs", "inplane_shift_per_pair",
             "z_field", "inplane_field".
     """
@@ -153,6 +157,11 @@ def register_steps(fixed, moving, z_fixed, z_moving, dz_bin=0.05, min_px=2000, u
         warnings.warn(f"the best z offset ({dz_um:.2f} um) is at the end of the range covered by the layers: the "
                       "material may lie outside the fixed volume", stacklevel=2)
 
+    ncc_low = bool(peak < min_ncc)
+    if ncc_low:
+        warnings.warn(f"the best NCC ({peak:.2f}) is below {min_ncc}: probably no real match, the material may lie "
+                      "outside the fixed volume", stacklevel=2)
+
     # in-plane: each fixed layer with the moving layer nearest in material z (within half a layer spacing); a single
     # moving layer has no spacing and is paired with the nearest fixed layer, however far apart the fixed layers are
     if np.isfinite(z_moving).sum() > 1:
@@ -179,7 +188,7 @@ def register_steps(fixed, moving, z_fixed, z_moving, dz_bin=0.05, min_px=2000, u
     d = int(np.median([j - i for i, j in pairs]))
     return {"dz_um": dz_um, "z_offset_layers": d, "inplane_shift_yx": yx,
             "transform": np.array([-d, np.round(yx[0]), np.round(yx[1])]),
-            "z_at_edge": z_at_edge, "ncc_peak": peak, "ncc_all_pairs_median": float(np.nanmedian(scores)),
+            "z_at_edge": z_at_edge, "ncc_low": ncc_low, "ncc_peak": peak, "ncc_all_pairs_median": float(np.nanmedian(scores)),
             "ncc_by_dz_um": dict(zip(x.tolist(), y.tolist())),
             "matched_layer_pairs": pairs, "inplane_shift_per_pair": shifts,
             "z_field": z_field, "inplane_field": inplane_field}
